@@ -1,463 +1,170 @@
 """
 retrain.py
 ----------
-Knowledge distillation retraining for Shishya.
+Offline retraining — Phase 5.
 
-Implements:
-- Hard Cross-Entropy loss
-- Soft KL-Divergence loss
-- Combined distillation loss
-- Adaptive distillation weighting based on knowledge-gap difficulty
-- Experience Pool validation fail-safe
+Combines the full original training dataset with either:
+  - an augmented TensorDataset (Pipelines B and D), or
+  - an AKRM experience pool Subset (Pipeline C)
+then runs a small number of additional training epochs starting from
+the baseline model's saved weights.
+
+Design notes
+------------
+  - A deep copy of the baseline model is made to avoid modifying the
+    original.  Pipelines B, C, and D therefore all start from exactly
+    the same initial weights.
+  - ConcatDataset ensures original samples are re-seen alongside the
+    new experience pool.  The combined loader is shuffled so the model
+    does not overfit to the ordering.
+  - This function is intentionally identical for all three retraining
+    pipelines.  The only variation is the experience_pool passed in.
+
+Type-compatibility note
+-----------------------
+  torchvision Subsets return labels as plain Python ints while
+  TensorDataset returns labels as LongTensors.  PyTorch's default
+  collate function cannot mix the two types in one batch.
+  TensorLabelDataset wraps any dataset so that its labels are always
+  returned as LongTensors, making it safe to concatenate with a
+  TensorDataset.
 """
 
 import copy
 
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 
-def compute_adaptive_alpha(
-    entropy,
-    min_alpha=0.2,
-    max_alpha=0.8,
-):
+class TensorLabelDataset(Dataset):
     """
-    Convert knowledge-gap difficulty into an adaptive
-    hard-loss weight.
+    Thin wrapper around any dataset whose __getitem__ returns (image, label).
 
-    Higher entropy = harder knowledge gap = higher alpha.
-
-    alpha controls the hard-loss contribution:
-
-        Total Loss =
-            alpha * Hard Loss
-            + (1 - alpha) * Soft Loss
+    Converts the label to a torch.LongTensor so that it can be safely
+    concatenated with a TensorDataset (which also returns tensor labels)
+    inside a ConcatDataset without causing collation errors.
     """
 
-    max_entropy = torch.log(
-        torch.tensor(10.0, dtype=torch.float32)
-    )
+    def __init__(self, dataset):
+        self.dataset = dataset
 
-    if not torch.is_tensor(entropy):
-        entropy = torch.tensor(
-            entropy,
-            dtype=torch.float32,
-        )
+    def __len__(self) -> int:
+        return len(self.dataset)
 
-    difficulty = torch.clamp(
-        entropy / max_entropy,
-        min=0.0,
-        max=1.0,
-    )
-
-    alpha = (
-        min_alpha
-        + difficulty * (max_alpha - min_alpha)
-    )
-
-    return alpha
-
-
-def distillation_loss(
-    student_logits,
-    teacher_logits,
-    labels,
-    alpha=0.5,
-    temperature=4.0,
-):
-    """
-    Calculate the combined knowledge-distillation loss.
-
-    Total loss =
-        alpha * Hard Loss
-        + (1 - alpha) * Soft KL Loss
-    """
-
-    hard_loss = F.cross_entropy(
-        student_logits,
-        labels,
-    )
-
-    soft_loss = F.kl_div(
-        F.log_softmax(
-            student_logits / temperature,
-            dim=1,
-        ),
-        F.softmax(
-            teacher_logits / temperature,
-            dim=1,
-        ),
-        reduction="batchmean",
-    ) * (temperature ** 2)
-
-    total_loss = (
-        alpha * hard_loss
-        + (1.0 - alpha) * soft_loss
-    )
-
-    return total_loss, hard_loss, soft_loss
+    def __getitem__(self, idx):
+        image, label = self.dataset[idx]
+        if not isinstance(label, torch.Tensor):
+            label = torch.tensor(label, dtype=torch.long)
+        return image, label
 
 
 def retrain_model(
     model,
-    data,
-    epochs=5,
-    lr=0.001,
-    alpha=0.5,
-    temperature=4.0,
-    device=None,
-    entropy_scores=None,
-    experience_pool=None,
-    pool_tolerance=1.5,
+    original_train_dataset,
+    augmented_dataset,
+    val_loader,
+    epochs:     int   = 8,
+    lr:         float = 0.001,
+    batch_size: int   = 64,
+    device            = "cpu",
 ):
     """
-    Retrain a student model using knowledge distillation.
-
-    If entropy_scores are provided, alpha is calculated
-    adaptively for each batch.
-
-    If an Experience Pool is provided, it is validated
-    before retraining begins.
+    Offline retraining: original training data + experience pool.
 
     Parameters
     ----------
-    model : nn.Module
-        Original trained model.
-
-    data : DataLoader
-        Training/experience-pool data.
-
-    epochs : int
-        Number of retraining epochs.
-
-    lr : float
-        Learning rate.
-
-    alpha : float
-        Fixed alpha used when entropy_scores are not provided.
-
-    temperature : float
-        Temperature used for soft distillation.
-
-    device : torch.device
-        CPU or CUDA device.
-
-    entropy_scores : array-like or None
-        Per-sample predictive entropy values.
-
-    experience_pool : ExperiencePool or None
-        Optional Experience Pool to validate before
-        retraining.
-
-    pool_tolerance : float
-        Maximum allowed class imbalance ratio.
+    model                  : Baseline model — deepcopy is made internally
+    original_train_dataset : Full original training Subset (not modified)
+    augmented_dataset      : Either a TensorDataset of augmented images
+                             (Pipelines B/D) or an AKRM experience pool
+                             Subset (Pipeline C).  Both are accepted.
+    val_loader             : Validation DataLoader (monitoring only —
+                             never used for selection or retraining)
+    epochs                 : Retraining epochs (default 8)
+    lr                     : Adam learning rate
+    batch_size             : Mini-batch size for the combined loader
+    device                 : torch.device or string
 
     Returns
     -------
-    dict
-        Retrained model, teacher model, training history,
-        and adaptive-alpha statistics.
+    retrained_model : Updated model after offline retraining
+    history         : Dict with per-epoch train/val metrics
     """
+    retrained_model = copy.deepcopy(model).to(device)
 
-    # ---------------------------------------------------------
-    # Experience Pool fail-safe
-    # ---------------------------------------------------------
-    if experience_pool is not None:
-
-        print()
-        print(
-            "Validating Experience Pool "
-            "before retraining..."
-        )
-
-        experience_pool.print_statistics()
-
-        experience_pool.validate(
-            tolerance=pool_tolerance
-        )
-
-        print(
-            "Experience Pool accepted. "
-            "Retraining can begin."
-        )
-        print()
-
-    # ---------------------------------------------------------
-    # Device
-    # ---------------------------------------------------------
-    if device is None:
-        device = torch.device(
-            "cuda"
-            if torch.cuda.is_available()
-            else "cpu"
-        )
-
-    # ---------------------------------------------------------
-    # Teacher and Student
-    # ---------------------------------------------------------
-    teacher = copy.deepcopy(model)
-    student = copy.deepcopy(model)
-
-    teacher = teacher.to(device)
-    student = student.to(device)
-
-    teacher.eval()
-
-    for parameter in teacher.parameters():
-        parameter.requires_grad = False
-
-    student.train()
-
-    # ---------------------------------------------------------
-    # Optimizer
-    # ---------------------------------------------------------
-    optimizer = torch.optim.Adam(
-        student.parameters(),
-        lr=lr,
+    # Both datasets are wrapped with TensorLabelDataset so that labels are
+    # always LongTensors regardless of whether the input is a TensorDataset
+    # (returns tensor labels) or a torchvision/AKRM Subset (returns int labels).
+    wrapped_train = TensorLabelDataset(original_train_dataset)
+    wrapped_pool  = TensorLabelDataset(augmented_dataset)
+    combined_dataset = ConcatDataset([wrapped_train, wrapped_pool])
+    combined_loader  = DataLoader(
+        combined_dataset, batch_size=batch_size, shuffle=True, num_workers=0
     )
 
-    # ---------------------------------------------------------
-    # Training history
-    # ---------------------------------------------------------
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(retrained_model.parameters(), lr=lr)
+
     history = {
-        "total_loss": [],
-        "hard_loss": [],
-        "soft_loss": [],
-        "accuracy": [],
-        "mean_alpha": [],
+        "train_loss": [], "train_acc": [],
+        "val_loss":   [], "val_acc":   [],
     }
 
-    # ---------------------------------------------------------
-    # Entropy scores
-    # ---------------------------------------------------------
-    if entropy_scores is not None:
+    print(
+        f"    Combined dataset: {len(original_train_dataset):,} original "
+        f"+ {len(augmented_dataset):,} augmented = {len(combined_dataset):,} total"
+    )
 
-        entropy_scores = torch.as_tensor(
-            entropy_scores,
-            dtype=torch.float32,
-        )
+    for epoch in range(1, epochs + 1):
 
-    # ---------------------------------------------------------
-    # Retraining loop
-    # ---------------------------------------------------------
-    for epoch in range(epochs):
+        # ── Training ──────────────────────────────────────────────────────
+        retrained_model.train()
+        train_loss = 0.0
+        correct = total = 0
 
-        student.train()
-
-        running_total = 0.0
-        running_hard = 0.0
-        running_soft = 0.0
-
-        correct = 0
-        total = 0
-
-        alpha_sum = 0.0
-        alpha_count = 0
-
-        sample_position = 0
-
-        for images, labels in data:
-
-            images = images.to(device)
-            labels = labels.to(device)
-
-            batch_size = labels.size(0)
-
+        for images, labels in combined_loader:
+            images, labels = images.to(device), labels.to(device)
             optimizer.zero_grad()
-
-            # -------------------------------------------------
-            # Teacher prediction
-            # -------------------------------------------------
-            with torch.no_grad():
-                teacher_logits = teacher(images)
-
-            # -------------------------------------------------
-            # Student prediction
-            # -------------------------------------------------
-            student_logits = student(images)
-
-            # -------------------------------------------------
-            # Adaptive alpha
-            # -------------------------------------------------
-            if entropy_scores is not None:
-
-                batch_entropy = entropy_scores[
-                    sample_position:
-                    sample_position + batch_size
-                ]
-
-                if len(batch_entropy) != batch_size:
-                    raise ValueError(
-                        "Entropy scores are not aligned "
-                        "with the Experience Pool/DataLoader. "
-                        "Use shuffle=False when adaptive "
-                        "entropy scores are supplied."
-                    )
-
-                batch_alpha = compute_adaptive_alpha(
-                    batch_entropy
-                )
-
-                # One alpha value for the whole batch.
-                batch_alpha = (
-                    batch_alpha.mean().item()
-                )
-
-                sample_position += batch_size
-
-            else:
-
-                batch_alpha = alpha
-
-            # -------------------------------------------------
-            # Distillation loss
-            # -------------------------------------------------
-            total_loss, hard_loss, soft_loss = (
-                distillation_loss(
-                    student_logits=student_logits,
-                    teacher_logits=teacher_logits,
-                    labels=labels,
-                    alpha=batch_alpha,
-                    temperature=temperature,
-                )
-            )
-
-            # -------------------------------------------------
-            # Backpropagation
-            # -------------------------------------------------
-            total_loss.backward()
-
+            outputs = retrained_model(images)
+            loss    = criterion(outputs, labels)
+            loss.backward()
             optimizer.step()
 
-            # -------------------------------------------------
-            # Loss statistics
-            # -------------------------------------------------
-            running_total += (
-                total_loss.item()
-                * batch_size
-            )
+            train_loss += loss.item()
+            _, preds    = outputs.max(1)
+            correct    += preds.eq(labels).sum().item()
+            total      += labels.size(0)
 
-            running_hard += (
-                hard_loss.item()
-                * batch_size
-            )
+        # ── Validation ────────────────────────────────────────────────────
+        retrained_model.eval()
+        val_loss = 0.0
+        val_correct = val_total = 0
 
-            running_soft += (
-                soft_loss.item()
-                * batch_size
-            )
+        with torch.no_grad():
+            for images, labels in val_loader:
+                images, labels = images.to(device), labels.to(device)
+                outputs      = retrained_model(images)
+                loss         = criterion(outputs, labels)
+                val_loss    += loss.item()
+                _, preds     = outputs.max(1)
+                val_correct += preds.eq(labels).sum().item()
+                val_total   += labels.size(0)
 
-            # -------------------------------------------------
-            # Accuracy
-            # -------------------------------------------------
-            predictions = torch.argmax(
-                student_logits,
-                dim=1,
-            )
+        t_loss = train_loss / len(combined_loader)
+        t_acc  = correct    / total
+        v_loss = val_loss   / len(val_loader)
+        v_acc  = val_correct / val_total
 
-            correct += (
-                (predictions == labels)
-                .sum()
-                .item()
-            )
-
-            total += batch_size
-
-            # -------------------------------------------------
-            # Alpha statistics
-            # -------------------------------------------------
-            alpha_sum += batch_alpha
-            alpha_count += 1
-
-        # -----------------------------------------------------
-        # Epoch statistics
-        # -----------------------------------------------------
-        if total == 0:
-            raise ValueError(
-                "Retraining DataLoader is empty. "
-                "Training cannot continue."
-            )
-
-        epoch_total = (
-            running_total / total
-        )
-
-        epoch_hard = (
-            running_hard / total
-        )
-
-        epoch_soft = (
-            running_soft / total
-        )
-
-        epoch_accuracy = (
-            correct / total
-        )
-
-        epoch_alpha = (
-            alpha_sum / alpha_count
-            if alpha_count > 0
-            else alpha
-        )
-
-        history["total_loss"].append(
-            epoch_total
-        )
-
-        history["hard_loss"].append(
-            epoch_hard
-        )
-
-        history["soft_loss"].append(
-            epoch_soft
-        )
-
-        history["accuracy"].append(
-            epoch_accuracy
-        )
-
-        history["mean_alpha"].append(
-            epoch_alpha
-        )
+        history["train_loss"].append(t_loss)
+        history["train_acc" ].append(t_acc)
+        history["val_loss"  ].append(v_loss)
+        history["val_acc"   ].append(v_acc)
 
         print(
-            f"Retraining Epoch "
-            f"{epoch + 1}/{epochs} | "
-            f"Total Loss: {epoch_total:.4f} | "
-            f"Hard Loss: {epoch_hard:.4f} | "
-            f"Soft Loss: {epoch_soft:.4f} | "
-            f"Accuracy: {epoch_accuracy:.4f} | "
-            f"Mean Alpha: {epoch_alpha:.4f}"
+            f"    Epoch {epoch:>2}/{epochs}  "
+            f"| Train Acc {t_acc:.4f}  | Val Acc {v_acc:.4f}"
         )
 
-    # ---------------------------------------------------------
-    # Final entropy alignment check
-    # ---------------------------------------------------------
-    if entropy_scores is not None:
-
-        if sample_position != len(
-            entropy_scores
-        ):
-            raise ValueError(
-                "Number of entropy scores does not "
-                "match the number of samples processed "
-                "by the retraining DataLoader."
-            )
-
-    # ---------------------------------------------------------
-    # Return results
-    # ---------------------------------------------------------
-    return {
-        "model": student,
-        "teacher": teacher,
-        "history": history,
-        "alpha": alpha,
-        "temperature": temperature,
-        "adaptive": (
-            entropy_scores is not None
-        ),
-        "experience_pool_validated": (
-            experience_pool is not None
-        ),
-    }
+    return retrained_model, history
